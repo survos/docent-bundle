@@ -1,0 +1,44 @@
+{
+    "name": "survos/docent-bundle",
+    "description": "A docent for story-contract (story.v1) documents: tours, exhibits and photo stories as narrated picture shows, built as OTIO timelines for otio-bundle's player.",
+    "type": "symfony-bundle",
+    "license": "MIT",
+    "keywords": [
+        "symfony",
+        "story-contract",
+        "otio",
+        "tour",
+        "narration",
+        "ken-burns"
+    ],
+    "require": {
+        "php": "^8.5",
+        "survos/kit-bundle": "^2.36",
+        "survos/otio": "^2.41.9",
+        "survos/otio-bundle": "^2.45",
+        "symfony/config": "^8.1",
+        "symfony/dependency-injection": "^8.1",
+        "symfony/http-kernel": "^8.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "Survos\\DocentBundle\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Survos\\DocentBundle\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "symfony": {
+            "bundle": "Survos\\DocentBundle\\SurvosDocentBundle"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^13.4"
+    }
+}

@@ -1,0 +1,80 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Survos\DocentBundle\Tests;
+
+use PHPUnit\Framework\TestCase;
+use Survos\DocentBundle\Playback\StoryPlayback;
+use Survos\DocentBundle\Timeline\StoryTimeline;
+use Survos\OtioBundle\Playback\RemotionProjector;
+
+final class StoryTimelineTest extends TestCase
+{
+    /** A small walking tour: a chapter, two photographed stops, one without a picture. */
+    private function story(array $voice = []): array
+    {
+        return [
+            'id' => 'curatescape:desmoines:1',
+            'title' => 'Corners of Old Downtown',
+            'subtitle' => 'Des Moines',
+            'resources' => [
+                'stop-1' => ['thumb' => 'https://example.org/1.jpg', 'year' => 1910, 'credit' => 'State Historical Society', 'rights' => 'CC BY-SA 4.0'],
+                'stop-2' => ['image' => 'https://example.org/2.jpg', 'year' => 1955, 'credit' => 'State Historical Society'],
+                'stop-3' => ['year' => 1999],
+            ],
+            'blocks' => [
+                ['type' => 'section', 'title' => 'Court Avenue'],
+                ['title' => 'The Hotel Savery', 'body' => 'Built for travelling salesmen.', 'media' => [['ref' => 'stop-1']]] + $voice,
+                ['title' => 'No picture', 'body' => 'Skipped.', 'media' => [['ref' => 'stop-3']]],
+                ['title' => 'The Fire Station', 'body' => str_repeat('A long Curatescape stop keeps going. ', 30), 'media' => [['ref' => 'stop-2']]],
+            ],
+            'credits' => [['label' => 'Story: Des Moines Historical']],
+        ];
+    }
+
+    public function testTourBecomesTitleChapterScenesAndCredits(): void
+    {
+        $projection = (new StoryPlayback(new StoryTimeline(), new RemotionProjector()))->projection($this->story());
+        $clips = $projection['clips'];
+        usort($clips, static fn (array $a, array $b) => $a['startFrame'] <=> $b['startFrame']);
+
+        self::assertSame(['title', 'title', 'lower-third', 'lower-third', 'credits'], array_column($clips, 'layout'));
+        self::assertSame('https://example.org/1.jpg', $clips[2]['url'], 'Curatescape stops show their thumb');
+        self::assertSame('https://example.org/2.jpg', $clips[3]['url']);
+        // Neighbouring scenes overlap for the dissolve.
+        self::assertLessThan($clips[2]['startFrame'] + $clips[2]['durationFrames'], $clips[3]['startFrame']);
+        self::assertSame(30.0, (float) $projection['fps']);
+    }
+
+    public function testLongStopTextIsExcerptedAndCreditsNameContributors(): void
+    {
+        $timelines = new StoryTimeline();
+        $report = $timelines->narrationReport($this->story());
+
+        self::assertTrue($report[2]['excerpted']);
+        self::assertLessThanOrEqual(45, $report[2]['words']);
+        self::assertFalse(StoryTimeline::isNarrated($this->story()));
+
+        $json = $timelines->timeline($this->story())->toJson();
+        self::assertStringContainsString('Photographs courtesy of State Historical Society', $json);
+        self::assertStringContainsString('CC BY-SA 4.0', $json);
+    }
+
+    public function testVoicedSceneAddsNarrationTrackAndLastsAsLongAsItsAudio(): void
+    {
+        $story = $this->story(['meta' => ['voice' => ['src' => 'https://example.org/n1.mp3', 'seconds' => 9.5, 'voice' => 'omnivoice-2101']]]);
+        $projection = (new StoryPlayback(new StoryTimeline(), new RemotionProjector()))->projection($story);
+
+        $audio = array_values(array_filter($projection['clips'], static fn (array $c) => 'audio' === $c['kind']));
+        self::assertCount(1, $audio);
+        self::assertSame('https://example.org/n1.mp3', $audio[0]['url']);
+        self::assertSame((int) round(9.5 * 30), $audio[0]['durationFrames']);
+    }
+
+    public function testStoryWithoutPicturesIsRefused(): void
+    {
+        $this->expectException(\DomainException::class);
+        (new StoryTimeline())->timeline(['id' => 'x', 'title' => 'Empty', 'resources' => [], 'blocks' => [['title' => 'a', 'media' => [['ref' => 'nope']]]]]);
+    }
+}

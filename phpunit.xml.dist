@@ -1,0 +1,1 @@
+<phpunit bootstrap="vendor/autoload.php" cacheDirectory=".phpunit.cache"><testsuites><testsuite name="Story"><directory>tests</directory></testsuite></testsuites></phpunit>

@@ -1,0 +1,409 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Survos\DocentBundle\Timeline;
+
+use Survos\Otio\RationalTime;
+use Survos\Otio\Timeline;
+use Survos\Otio\TimeRange;
+
+/**
+ * A story-contract (story.v1) document as an OTIO timeline: a title card, one clip per media
+ * block, chapter cards for `section` blocks, rolling credits.
+ *
+ * A/B rolled so photos dissolve into each other. Each block's narration is its closed caption;
+ * when a block has been voiced (meta.voice: src, seconds, voice), a Narration audio track carries
+ * it and the scene lasts as long as its audio, otherwise it is held long enough to read. Photos get
+ * a Ken Burns move, cycling through a few directions so consecutive clips don't drift the same way.
+ * Clip targets are the story's own resource refs; resolver() turns them into image URLs.
+ *
+ * Presentation hints live under metadata.survos (otio-bundle's profile, version 1).
+ */
+final class StoryTimeline
+{
+    private const int FPS = 30;
+    private const float READING_WORDS_PER_SECOND = 2.6;
+    private const float MIN_SECONDS = 6.0;
+    private const float MAX_SECONDS = 16.0;
+    private const float TITLE_SECONDS = 8.0;
+    /** A chapter card: room for music to settle and the heading to be read. */
+    private const float CHAPTER_SECONDS = 5.5;
+    private const float CREDITS_SECONDS = 12.0;
+    /** Roll speed: seconds per credit line, slow enough to read. */
+    private const float CREDIT_LINE_SECONDS = 0.9;
+
+    /** Seconds two neighbouring clips overlap while one dissolves into the next. */
+    private const float CROSSFADE_SECONDS = 1.2;
+    /** Silence before a scene's narration starts, and after it ends (the next dissolve sits in it). */
+    private const float VOICE_LEAD = 0.8;
+    private const float VOICE_TAIL = 1.6;
+    /** Clip target prefix for narration audio; the rest of the target is the audio URL. */
+    private const string VOICE_TARGET = 'narration:';
+    /** Longest block body played as narration; longer source text is excerpted. */
+    private const int NARRATION_MAX_WORDS = 45;
+
+    /** Push-ins, pull-outs and pans; positions are percentages, scale 1–3. */
+    private const array MOTIONS = [
+        ['fromScale' => 1.0, 'toScale' => 1.28, 'fromX' => 50, 'toX' => 50, 'fromY' => 50, 'toY' => 38],
+        ['fromScale' => 1.3, 'toScale' => 1.12, 'fromX' => 30, 'toX' => 68, 'fromY' => 50, 'toY' => 50],
+        ['fromScale' => 1.08, 'toScale' => 1.35, 'fromX' => 66, 'toX' => 40, 'fromY' => 40, 'toY' => 58],
+        ['fromScale' => 1.32, 'toScale' => 1.0, 'fromX' => 50, 'toX' => 50, 'fromY' => 30, 'toY' => 55],
+        ['fromScale' => 1.15, 'toScale' => 1.3, 'fromX' => 70, 'toX' => 30, 'fromY' => 55, 'toY' => 45],
+    ];
+
+    /** @param array<string, mixed> $story a served story.v1 document, resources filled */
+    public function timeline(array $story): Timeline
+    {
+        $clips = [];
+        $mediaBlocks = array_values(array_filter(
+            $story['blocks'] ?? [],
+            static fn (array $block) => self::filmable($story, $block),
+        ));
+        if ([] === $mediaBlocks) {
+            throw new \DomainException(sprintf('Story "%s" has no media blocks to film.', $story['id']));
+        }
+
+        $first = $mediaBlocks[0]['media'][0]['ref'];
+        $clips[] = $this->clip($story['title'], $first, self::TITLE_SECONDS, [
+            'layout' => 'title',
+            'eyebrow' => $story['subtitle'] ?? '',
+            'caption' => $story['dek'] ?? '',
+            'motion' => self::MOTIONS[0],
+        ]);
+
+        $i = 0;
+        $chapter = 0;
+        $pending = null;
+        foreach ($story['blocks'] ?? [] as $block) {
+            // A `section` block opens a chapter: its card plays over the chapter's first photo.
+            if (($block['type'] ?? null) === 'section') {
+                $pending = (string) ($block['title'] ?? '');
+                continue;
+            }
+            // A stop without a picture cannot be filmed; skip it rather than fail the whole movie.
+            if (!self::filmable($story, $block)) {
+                continue;
+            }
+            $ref = $block['media'][0]['ref'];
+            if (null !== $pending) {
+                $clips[] = $this->clip($pending, $ref, self::CHAPTER_SECONDS, [
+                    'layout' => 'title',
+                    'eyebrow' => 'Chapter '.++$chapter,
+                    'motion' => self::MOTIONS[$i % \count(self::MOTIONS)],
+                ]);
+                $pending = null;
+            }
+            $body = self::excerpt(trim(strip_tags((string) ($block['body'] ?? ''))));
+            $voice = $block['meta']['voice'] ?? null;
+            // A voiced scene lasts as long as its narration, plus a breath before and after.
+            $seconds = null !== $voice ? round($voice['seconds'] + self::VOICE_LEAD + self::VOICE_TAIL, 2) : $this->readingSeconds($body);
+            $clips[] = $this->clip($block['title'] ?? '', $ref, $seconds, [
+                // A lower third names the scene and its year; the narration plays as closed captions.
+                // Contributors roll at the end.
+                'layout' => 'lower-third',
+                'eyebrow' => (string) ($story['resources'][$ref]['year'] ?? ''),
+                'caption' => $body,
+                'motion' => self::MOTIONS[++$i % \count(self::MOTIONS)],
+            ], $voice);
+        }
+
+        $roll = $this->creditRoll($story, $mediaBlocks);
+        $clips[] = $this->clip($story['title'], end($mediaBlocks)['media'][0]['ref'], $roll['seconds'], [
+            'layout' => 'credits',
+            'eyebrow' => 'Credits',
+            'caption' => $roll['text'],
+            'motion' => ['fromScale' => 1.1, 'toScale' => 1.0, 'fromX' => 50, 'toX' => 50, 'fromY' => 50, 'toY' => 50],
+        ]);
+
+        return Timeline::fromJson(json_encode([
+            'OTIO_SCHEMA' => 'Timeline.1',
+            'name' => $story['title'],
+            'metadata' => [
+                'survos' => ['version' => 1, 'fps' => self::FPS, 'width' => 1280, 'height' => 720, 'fadeInSeconds' => 1.5, 'fadeOutSeconds' => 2.0],
+                'story' => ['id' => $story['id'], 'status' => $story['status'] ?? null],
+            ],
+            'tracks' => [
+                'OTIO_SCHEMA' => 'Stack.1', 'name' => 'tracks', 'metadata' => (object) [], 'effects' => [],
+                'children' => $this->dissolve($clips),
+            ],
+        ], \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES));
+    }
+
+    /**
+     * Sequential clips as two alternating video tracks (A/B roll) that overlap by CROSSFADE_SECONDS.
+     * The upper track (B) carries the dissolve: a B clip fades in over the A clip ending beneath it,
+     * and fades out to reveal the next A clip.
+     *
+     * @param list<array<string, mixed>> $clips
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function dissolve(array $clips): array
+    {
+        $tracks = [[], []];
+        $ends = [0.0, 0.0];
+        $voices = [];
+        $start = 0.0;
+        foreach ($clips as $i => $clip) {
+            $roll = $i % 2;
+            $seconds = $this->seconds($clip);
+            if (1 === $roll) {
+                $clip['metadata']['survos']['fadeInSeconds'] = self::CROSSFADE_SECONDS;
+                if ($i < \count($clips) - 1) {
+                    $clip['metadata']['survos']['fadeOutSeconds'] = self::CROSSFADE_SECONDS;
+                }
+            }
+            if ($start > $ends[$roll]) {
+                $tracks[$roll][] = [
+                    'OTIO_SCHEMA' => 'Gap.1', 'name' => '', 'metadata' => (object) [], 'effects' => [],
+                    'source_range' => $this->range($start - $ends[$roll]),
+                ];
+            }
+            if (isset($clip['voice'])) {
+                $voices[] = ['start' => $start + self::VOICE_LEAD, 'voice' => $clip['voice'], 'name' => $clip['name']];
+                unset($clip['voice']);
+            }
+            $tracks[$roll][] = $clip;
+            $ends[$roll] = $start + $seconds;
+            $start += $seconds - self::CROSSFADE_SECONDS;
+        }
+
+        $track = static fn (string $name, string $kind, array $children) => [
+            'OTIO_SCHEMA' => 'Track.1', 'name' => $name, 'kind' => $kind,
+            'children' => $children, 'metadata' => (object) [], 'effects' => [],
+        ];
+        $result = [$track('A roll', 'Video', $tracks[0]), $track('B roll', 'Video', $tracks[1])];
+        if ([] !== $voices) {
+            $result[] = $track('Narration', 'Audio', $this->voiceTrack($voices));
+        }
+
+        return $result;
+    }
+
+    /**
+     * Narration clips at their scenes' start times, gaps between.
+     *
+     * @param list<array{start: float, voice: array<string, mixed>, name: string}> $voices
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function voiceTrack(array $voices): array
+    {
+        $children = [];
+        $cursor = 0.0;
+        foreach ($voices as $v) {
+            if ($v['start'] > $cursor) {
+                $children[] = ['OTIO_SCHEMA' => 'Gap.1', 'name' => '', 'metadata' => (object) [], 'effects' => [], 'source_range' => $this->range($v['start'] - $cursor)];
+            }
+            $children[] = [
+                'OTIO_SCHEMA' => 'Clip.2',
+                'name' => $v['name'].' ('.$v['voice']['voice'].')',
+                'source_range' => $this->range($v['voice']['seconds']),
+                'metadata' => ['survos' => []],
+                'effects' => [], 'markers' => [], 'enabled' => true,
+                'media_references' => ['DEFAULT_MEDIA' => [
+                    'OTIO_SCHEMA' => 'ExternalReference.1', 'target_url' => self::VOICE_TARGET.$v['voice']['src'], 'metadata' => (object) [], 'available_range' => null,
+                ]],
+                'active_media_reference_key' => 'DEFAULT_MEDIA',
+            ];
+            // Frame-rounded, like the projector, so later clips don't drift.
+            $cursor = $v['start'] + round($v['voice']['seconds'] * self::FPS) / self::FPS;
+        }
+
+        return $children;
+    }
+
+    /** @param array<string, mixed> $clip */
+    private function seconds(array $clip): float
+    {
+        return $clip['source_range']->duration->value / self::FPS;
+    }
+
+    private function range(float $seconds): TimeRange
+    {
+        return new TimeRange(new RationalTime(0, self::FPS), new RationalTime(round($seconds * self::FPS), self::FPS));
+    }
+
+    /**
+     * RemotionProjector's resolver: a clip target (folio row id) to the story resource's image.
+     *
+     * @param array<string, mixed> $story
+     */
+    public function resolver(array $story): callable
+    {
+        return static function (string $ref) use ($story): array {
+            if (str_starts_with($ref, self::VOICE_TARGET)) {
+                return ['id' => $ref, 'url' => substr($ref, \strlen(self::VOICE_TARGET)), 'kind' => 'audio'];
+            }
+            $resource = $story['resources'][$ref] ?? [];
+            // Folio rows give a sized `image`; Curatescape stops only a full-size `thumb`.
+            $url = $resource['image'] ?? $resource['thumb'] ?? throw new \DomainException(\sprintf('No image for "%s".', $ref));
+
+            // No per-photo credit on screen: "Waverly Public Library" under a drugstore reads as the
+            // subject. Contributors are thanked in the rolling credits instead.
+            return ['id' => $ref, 'url' => $url, 'kind' => 'image'];
+        };
+    }
+
+    /**
+     * Rolling end credits: every photograph shown, in order, grouped by contributor, then
+     * the rights and the story's own credits. Sections are separated by a blank line, each headed
+     * by its first line (otio-bundle's `credits` layout).
+     *
+     * @param array<string, mixed>       $story
+     * @param list<array<string, mixed>> $mediaBlocks
+     *
+     * @return array{text: string, seconds: float}
+     */
+    private function creditRoll(array $story, array $mediaBlocks): array
+    {
+        $byContributor = $rights = $seen = [];
+        foreach ($mediaBlocks as $block) {
+            $ref = $block['media'][0]['ref'];
+            if (isset($seen[$ref])) {
+                continue;
+            }
+            $seen[$ref] = true;
+            $resource = $story['resources'][$ref] ?? [];
+            $byContributor[$resource['credit'] ?? ''][] = self::dated($resource['year'] ?? null, $block['title'] ?? null);
+            if (isset($resource['rights'])) {
+                $rights[$resource['rights']] = $resource['rights'];
+            }
+        }
+        $sections = [];
+        foreach ($byContributor as $contributor => $photos) {
+            $sections[] = ['' !== $contributor ? 'Photographs courtesy of '.$contributor : 'Photographs', ...$photos];
+        }
+        if ([] !== $rights) {
+            $sections[] = ['Rights', ...array_values($rights)];
+        }
+        if (($labels = array_column($story['credits'] ?? [], 'label')) !== []) {
+            $sections[] = ['Story', ...$labels];
+        }
+        $lines = array_sum(array_map(\count(...), $sections)) + 2 * \count($sections);
+
+        return [
+            'text' => implode("\n\n", array_map(static fn (array $section) => implode("\n", $section), $sections)),
+            'seconds' => max(self::CREDITS_SECONDS, round($lines * self::CREDIT_LINE_SECONDS, 1)),
+        ];
+    }
+
+    /**
+     * Per-block narration diagnostics for the movie page: source length, the caption actually
+     * played, whether it was excerpted, and how long it stays on screen.
+     *
+     * @param array<string, mixed> $story
+     *
+     * @return list<array{title: string, ref: string, sourceWords: int, narration: string, words: int, excerpted: bool, seconds: float, voice: ?string}>
+     */
+    public function narrationReport(array $story): array
+    {
+        $rows = [];
+        foreach ($story['blocks'] ?? [] as $block) {
+            if (!isset($block['media'][0]['ref'])) {
+                continue;
+            }
+            $source = trim(strip_tags((string) ($block['body'] ?? '')));
+            $narration = self::excerpt($source);
+            $rows[] = [
+                'title' => (string) ($block['title'] ?? ''),
+                'ref' => $block['media'][0]['ref'],
+                'sourceWords' => str_word_count($source),
+                'narration' => $narration,
+                'words' => str_word_count($narration),
+                'excerpted' => $narration !== $source,
+                // Voiced scenes: the audio's length and voice; otherwise the time held to read it.
+                'seconds' => (float) ($block['meta']['voice']['seconds'] ?? $this->readingSeconds($narration)),
+                'voice' => $block['meta']['voice']['voice'] ?? null,
+            ];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * A media block whose resource has an image to show.
+     *
+     * @param array<string, mixed> $story
+     * @param array<string, mixed> $block
+     */
+    private static function filmable(array $story, array $block): bool
+    {
+        $ref = $block['media'][0]['ref'] ?? null;
+        $resource = null === $ref ? null : ($story['resources'][$ref] ?? null);
+
+        return null !== $resource && (isset($resource['image']) || isset($resource['thumb']));
+    }
+
+    /**
+     * True when every block's body is short enough to be read as narration as-is.
+     *
+     * @param array<string, mixed> $story
+     */
+    public static function isNarrated(array $story): bool
+    {
+        foreach ($story['blocks'] ?? [] as $block) {
+            if (str_word_count(strip_tags((string) ($block['body'] ?? ''))) > self::NARRATION_MAX_WORDS) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Stand-in until a story is narrated: long source text (a Curatescape stop runs to pages)
+     * is cut to its opening sentences, NARRATION_MAX_WORDS at most.
+     */
+    private static function excerpt(string $text): string
+    {
+        if (str_word_count($text) <= self::NARRATION_MAX_WORDS) {
+            return $text;
+        }
+        $excerpt = '';
+        foreach (preg_split('/(?<=[.!?])\s+/u', $text) ?: [] as $sentence) {
+            if ('' !== $excerpt && str_word_count($excerpt.' '.$sentence) > self::NARRATION_MAX_WORDS) {
+                break;
+            }
+            $excerpt = trim($excerpt.' '.$sentence);
+        }
+
+        return str_word_count($excerpt) > self::NARRATION_MAX_WORDS
+            ? implode(' ', \array_slice(preg_split('/\s+/u', $excerpt) ?: [], 0, self::NARRATION_MAX_WORDS)).'…'
+            : $excerpt;
+    }
+
+    private static function dated(int|string|null $year, ?string $label): string
+    {
+        return implode(' · ', array_filter([(string) $year, (string) $label], static fn (string $v) => '' !== $v));
+    }
+
+    private function readingSeconds(string $text): float
+    {
+        $words = str_word_count($text);
+
+        return round(min(self::MAX_SECONDS, max(self::MIN_SECONDS, $words / self::READING_WORDS_PER_SECOND + 2.0)), 1);
+    }
+
+    /**
+     * @param array<string, mixed>      $survos
+     * @param array<string, mixed>|null $voice
+     *
+     * @return array<string, mixed>
+     */
+    private function clip(string $name, string $ref, float $seconds, array $survos, ?array $voice = null): array
+    {
+        return array_filter(['voice' => $voice]) + [
+            'OTIO_SCHEMA' => 'Clip.2',
+            'name' => $name,
+            'source_range' => $this->range($seconds),
+            'metadata' => ['survos' => $survos + ['layout' => 'editorial']],
+            'effects' => [], 'markers' => [], 'enabled' => true,
+            'media_references' => ['DEFAULT_MEDIA' => [
+                'OTIO_SCHEMA' => 'ExternalReference.1', 'target_url' => $ref, 'metadata' => (object) [], 'available_range' => null,
+            ]],
+            'active_media_reference_key' => 'DEFAULT_MEDIA',
+        ];
+    }
+}
