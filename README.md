@@ -43,7 +43,7 @@ public function movie(string $id, StoryPlayback $playback): JsonResponse
 ```
 
 ```js
-import { mountOtioPlayer } from '@survos/otio-bundle/player';
+import { mountOtioPlayer } from '@tacman1123/otio-player';
 
 const projection = await (await fetch(url)).json();
 const player = mountOtioPlayer(element, projection);

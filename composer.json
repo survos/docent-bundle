@@ -39,6 +39,10 @@
         "sort-packages": true
     },
     "require-dev": {
-        "phpunit/phpunit": "^13.4"
+        "phpunit/phpunit": "^13.4",
+        "survos/ai-workflow-bundle": "^2.47"
+    },
+    "suggest": {
+        "survos/ai-workflow-bundle": "Draft narrations with AI (NarrateStopTask): text to a short spoken script over photos."
     }
 }

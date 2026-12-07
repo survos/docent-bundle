@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Survos\DocentBundle;
 
+use Survos\AiWorkflowBundle\Task\AbstractPromptTask;
+use Survos\DocentBundle\Narration\NarrateStopTask;
 use Survos\DocentBundle\Playback\StoryPlayback;
 use Survos\DocentBundle\Timeline\StoryTimeline;
 use Survos\Kit\AbstractSurvosBundle;
@@ -24,5 +26,11 @@ final class SurvosDocentBundle extends AbstractSurvosBundle
         $services = $container->services();
         $services->set(StoryTimeline::class)->autowire()->autoconfigure()->public();
         $services->set(StoryPlayback::class)->autowire()->autoconfigure()->public();
+
+        // Text to narration needs survos/ai-workflow-bundle (and an ai.agent.narration agent);
+        // apps that only play stories do without it.
+        if (class_exists(AbstractPromptTask::class)) {
+            $services->set(NarrateStopTask::class)->autowire()->autoconfigure()->public();
+        }
     }
 }

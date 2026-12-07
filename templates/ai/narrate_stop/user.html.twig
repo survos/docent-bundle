@@ -1,0 +1,12 @@
+{% autoescape false %}
+Stop: {{ title }}
+{% if lede %}Lede: {{ lede }}
+{% endif %}
+Text:
+{{ description }}
+
+Photographs:
+{% for p in photos %}- seq {{ p.seq }}: {{ p.caption ?: '(no caption)' }}{% if p.credit is defined and p.credit %} [{{ p.credit }}]{% endif %}
+
+{% endfor %}
+{% endautoescape %}
