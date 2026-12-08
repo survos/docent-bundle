@@ -61,6 +61,23 @@ final class StoryTimelineTest extends TestCase
         self::assertStringContainsString('CC BY-SA 4.0', $json);
     }
 
+    public function testRightsAreOneNoteThatNamesTheLicencesAndAnyPhotoUsedByPermission(): void
+    {
+        $story = $this->story();
+        $story['resources']['stop-2']['rights'] = 'Courtesy of the Society';
+        $story['meta']['assetsUrl'] = 'https://example.org/stop#assets';
+        $projection = (new StoryPlayback(new StoryTimeline(), new RemotionProjector()))->projection($story);
+        $credits = array_values(array_filter($projection['clips'], static fn (array $c) => 'credits' === ($c['layout'] ?? null)))[0]['caption'];
+        $sections = explode("\n\n", $credits);
+
+        self::assertStringStartsWith('Photographs courtesy of State Historical Society', $sections[0]);
+        self::assertStringNotContainsString('CC BY-SA', $sections[0], 'no licence line under each credit');
+        $rights = array_values(array_filter($sections, static fn (string $s) => str_starts_with($s, 'Rights')))[0];
+        self::assertStringContainsString(': Courtesy of the Society.', $rights);
+        self::assertStringContainsString('The other photographs are in the public domain or open licensed: CC BY-SA 4.0.', $rights);
+        self::assertStringEndsWith('Every photograph and source, with its licence: https://example.org/stop#assets', $rights);
+    }
+
     public function testVoicedSceneAddsNarrationTrackAndLastsAsLongAsItsAudio(): void
     {
         $story = $this->story(['meta' => ['voice' => ['src' => 'https://example.org/n1.mp3', 'seconds' => 9.5, 'voice' => 'omnivoice-2101']]]);

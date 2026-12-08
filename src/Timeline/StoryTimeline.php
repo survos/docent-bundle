@@ -285,9 +285,12 @@ final class StoryTimeline
     }
 
     /**
-     * Rolling end credits: every photograph shown, in order, grouped by contributor, then
-     * the rights and the story's own credits. Sections are separated by a blank line, each headed
-     * by its first line (otio-bundle's `credits` layout).
+     * Rolling end credits: every photograph shown, in order, grouped by contributor; then one note on rights.
+     * Photos in the public domain or under an open licence are covered by a single line naming the licences
+     * used (CC BY asks for the licence to be named); any photo used by permission is named with its terms,
+     * so the note never claims more than is true; `meta.assetsUrl`, when given, says where each one is listed in
+     * full. Then the story's own credits. Sections are separated by a
+     * blank line, each headed by its first line (otio-bundle's `credits` layout).
      *
      * @param array<string, mixed>       $story
      * @param list<array<string, mixed>> $mediaBlocks
@@ -296,7 +299,8 @@ final class StoryTimeline
      */
     private function creditRoll(array $story, array $mediaBlocks): array
     {
-        $byContributor = $rights = $seen = [];
+        $byContributor = $licences = $restricted = $seen = [];
+        $open = false;
         foreach ($mediaBlocks as $block) {
             $ref = $block['media'][0]['ref'];
             if (isset($seen[$ref])) {
@@ -305,16 +309,37 @@ final class StoryTimeline
             $seen[$ref] = true;
             $resource = $story['resources'][$ref] ?? [];
             $byContributor[$resource['credit'] ?? ''][] = self::dated($resource['year'] ?? null, $block['title'] ?? null);
-            if (isset($resource['rights'])) {
-                $rights[$resource['rights']] = $resource['rights'];
+            $rights = trim((string) ($resource['rights'] ?? ''));
+            if ('' === $rights) {
+                continue;
+            }
+            if (preg_match('~\b(CC0|CC BY(?:-SA)?\s*[\d.]+)~i', $rights, $m)) {
+                $open = true;
+                $licences[strtoupper($m[1])] = strtoupper($m[1]);
+            } elseif (preg_match('~public domain|no known restrictions~i', $rights)) {
+                $open = true;
+            } else {
+                $restricted[$rights][] = $block['title'] ?? $ref;
             }
         }
         $sections = [];
         foreach ($byContributor as $contributor => $photos) {
             $sections[] = ['' !== $contributor ? 'Photographs courtesy of '.$contributor : 'Photographs', ...$photos];
         }
-        if ([] !== $rights) {
-            $sections[] = ['Rights', ...array_values($rights)];
+        $note = [];
+        if ($open) {
+            sort($licences);
+            $note[] = ([] === $restricted ? 'All photographs are' : 'The other photographs are').' in the public domain'
+                .([] === $licences ? '.' : ' or open licensed: '.implode(', ', $licences).'.');
+        }
+        foreach ($restricted as $rights => $titles) {
+            array_unshift($note, implode(', ', $titles).': '.$rights.'.');
+        }
+        if (\is_string($url = $story['meta']['assetsUrl'] ?? null) && '' !== $url) {
+            $note[] = 'Every photograph and source, with its licence: '.$url;
+        }
+        if ([] !== $note) {
+            $sections[] = ['Rights', ...$note];
         }
         if (($labels = array_column($story['credits'] ?? [], 'label')) !== []) {
             $sections[] = ['Story', ...$labels];
