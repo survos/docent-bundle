@@ -72,6 +72,33 @@ final class StoryTimelineTest extends TestCase
         self::assertSame((int) round(9.5 * 30), $audio[0]['durationFrames']);
     }
 
+    public function testClippingSceneGetsItsLayoutWithCuesAfterTheLeadIn(): void
+    {
+        $clipping = ['width' => 947, 'height' => 853, 'headline' => [[80, 48, 848, 50]], 'headlineAt' => 5.1,
+            'lines' => [['box' => [510, 493, 404, 49], 'start' => 6.0, 'end' => 7.2]], 'quote' => 'Two boats already', 'pullAt' => 8.0];
+        $story = $this->story(['meta' => ['voice' => ['src' => 'https://example.org/n1.mp3', 'seconds' => 9.5, 'voice' => 'omnivoice-2101'], 'clipping' => $clipping]]);
+        $projection = (new StoryPlayback(new StoryTimeline(), new RemotionProjector()))->projection($story);
+
+        $scene = array_values(array_filter($projection['clips'], static fn (array $c) => 'clipping' === $c['layout']));
+        self::assertCount(1, $scene);
+        self::assertSame(5.9, $scene[0]['clipping']['headlineAt']);
+        self::assertSame(6.8, $scene[0]['clipping']['lines'][0]['start']);
+        self::assertSame(8.8, $scene[0]['clipping']['pullAt']);
+        // The quote comes at the end of the narration, so the scene is held for the pull quote.
+        self::assertSame((int) round((8.8 + 4.0 + 1.2) * 30), $scene[0]['durationFrames']);
+    }
+
+    public function testClippingSpeakerMovesWithTheOtherCues(): void
+    {
+        $clipping = ['width' => 900, 'height' => 800, 'lines' => [['box' => [0, 0, 10, 10], 'start' => 2.0, 'end' => 3.0]], 'quote' => 'q', 'pullAt' => 4.0,
+            'speaker' => ['quote' => 'In my judgment', 'attribution' => 'Gov. Stone', 'portrait' => null, 'at' => 4.0, 'end' => 7.5]];
+        $story = $this->story(['meta' => ['voice' => ['src' => 'https://example.org/n1.mp3', 'seconds' => 9.5, 'voice' => 'omnivoice-2101'], 'clipping' => $clipping]]);
+        $projection = (new StoryPlayback(new StoryTimeline(), new RemotionProjector()))->projection($story);
+
+        $scene = array_values(array_filter($projection['clips'], static fn (array $c) => 'clipping' === $c['layout']))[0];
+        self::assertSame([4.8, 8.3], [$scene['clipping']['speaker']['at'], $scene['clipping']['speaker']['end']]);
+    }
+
     public function testStoryWithoutPicturesIsRefused(): void
     {
         $this->expectException(\DomainException::class);

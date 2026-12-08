@@ -40,6 +40,8 @@ final class StoryTimeline
     private const float VOICE_TAIL = 1.6;
     /** Clip target prefix for narration audio; the rest of the target is the audio URL. */
     private const string VOICE_TARGET = 'narration:';
+    /** How long a clipping scene's pull quote stays up, fade-in included, before the next scene dissolves in. */
+    private const float PULL_QUOTE_SECONDS = 4.0;
     /** Longest block body played as narration; longer source text is excerpted. */
     private const int NARRATION_MAX_WORDS = 45;
 
@@ -98,14 +100,25 @@ final class StoryTimeline
             $voice = $block['meta']['voice'] ?? null;
             // A voiced scene lasts as long as its narration, plus a breath before and after.
             $seconds = null !== $voice ? round($voice['seconds'] + self::VOICE_LEAD + self::VOICE_TAIL, 2) : $this->readingSeconds($body);
-            $clips[] = $this->clip($block['title'] ?? '', $ref, $seconds, [
+            $scene = [
                 // A lower third names the scene and its year; the narration plays as closed captions.
                 // Contributors roll at the end.
                 'layout' => 'lower-third',
                 'eyebrow' => (string) ($story['resources'][$ref]['year'] ?? ''),
                 'caption' => $body,
                 'motion' => self::MOTIONS[++$i % \count(self::MOTIONS)],
-            ], $voice);
+            ];
+            // A newspaper clipping (meta.clipping: boxes on the image, cues in seconds of narration) gets
+            // otio-bundle's `clipping` layout; its cues move by the silence before the narration starts.
+            if (null !== $voice && \is_array($clipping = $block['meta']['clipping'] ?? null)) {
+                $clipping = self::shiftCues($clipping, self::VOICE_LEAD);
+                $scene = ['layout' => 'clipping', 'clipping' => $clipping] + $scene;
+                // Hold the scene until the pull quote has been up long enough to read, before the dissolve.
+                if (isset($clipping['pullAt'])) {
+                    $seconds = max($seconds, round($clipping['pullAt'] + self::PULL_QUOTE_SECONDS + self::CROSSFADE_SECONDS, 2));
+                }
+            }
+            $clips[] = $this->clip($block['title'] ?? '', $ref, $seconds, $scene, $voice);
         }
 
         $roll = $this->creditRoll($story, $mediaBlocks);
@@ -128,6 +141,31 @@ final class StoryTimeline
                 'children' => $this->dissolve($clips),
             ],
         ], \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES));
+    }
+
+    /**
+     * @param array<string, mixed> $clipping
+     *
+     * @return array<string, mixed>
+     */
+    private static function shiftCues(array $clipping, float $by): array
+    {
+        if (isset($clipping['headlineAt'])) {
+            $clipping['headlineAt'] = round($clipping['headlineAt'] + $by, 2);
+        }
+        foreach ($clipping['lines'] ?? [] as $n => $line) {
+            $clipping['lines'][$n]['start'] = round($line['start'] + $by, 2);
+            $clipping['lines'][$n]['end'] = round($line['end'] + $by, 2);
+        }
+        if (isset($clipping['pullAt'])) {
+            $clipping['pullAt'] = round($clipping['pullAt'] + $by, 2);
+        }
+        if (isset($clipping['speaker']['at'], $clipping['speaker']['end'])) {
+            $clipping['speaker']['at'] = round($clipping['speaker']['at'] + $by, 2);
+            $clipping['speaker']['end'] = round($clipping['speaker']['end'] + $by, 2);
+        }
+
+        return $clipping;
     }
 
     /**
