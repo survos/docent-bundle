@@ -126,6 +126,7 @@ final class StoryTimeline
             'layout' => 'credits',
             'eyebrow' => 'Credits',
             'caption' => $roll['text'],
+            'roll' => $roll['roll'],
             'motion' => ['fromScale' => 1.1, 'toScale' => 1.0, 'fromX' => 50, 'toX' => 50, 'fromY' => 50, 'toY' => 50],
         ]);
 
@@ -285,21 +286,26 @@ final class StoryTimeline
     }
 
     /**
-     * Rolling end credits: every photograph shown, in order, grouped by contributor; then one note on rights.
-     * Photos in the public domain or under an open licence are covered by a single line naming the licences
-     * used (CC BY asks for the licence to be named); any photo used by permission is named with its terms,
-     * so the note never claims more than is true; `meta.assetsUrl`, when given, says where each one is listed in
-     * full. Then the story's own credits. Sections are separated by a
-     * blank line, each headed by its first line (otio-bundle's `credits` layout).
+     * Rolling end credits, in sections: the photographs shown, then the newspapers, each grouped by the collection
+     * they come from (a resource's `collection`, else its whole `credit`) and listing what each one is in the film,
+     * its year and who made it (`by`); then one note on rights; then the story's sources; then `meta.thanks`.
+     *
+     * Photos in the public domain or under an open licence are covered by a single rights line naming the licences
+     * used (CC BY asks for the licence to be named); anything used by permission is named with its terms, so the
+     * note never claims more than is true; `meta.assetsUrl`, when given, says where each one is listed in full.
+     *
+     * `roll` is the structure otio-bundle's `credits` layout sets; `text` is the same roll as plain text, sections
+     * separated by a blank line and headed by their first line, for players that only read the caption.
      *
      * @param array<string, mixed>       $story
      * @param list<array<string, mixed>> $mediaBlocks
      *
-     * @return array{text: string, seconds: float}
+     * @return array{roll: list<array<string, mixed>>, text: string, seconds: float}
      */
     private function creditRoll(array $story, array $mediaBlocks): array
     {
-        $byContributor = $licences = $restricted = $seen = [];
+        $groups = ['Photographs' => [], 'Newspapers' => []];
+        $licences = $restricted = $seen = [];
         $open = false;
         foreach ($mediaBlocks as $block) {
             $ref = $block['media'][0]['ref'];
@@ -308,7 +314,16 @@ final class StoryTimeline
             }
             $seen[$ref] = true;
             $resource = $story['resources'][$ref] ?? [];
-            $byContributor[$resource['credit'] ?? ''][] = self::dated($resource['year'] ?? null, $block['title'] ?? null);
+            $section = 'page' === ($resource['type'] ?? null) ? 'Newspapers' : 'Photographs';
+            $collection = trim((string) ($resource['collection'] ?? $resource['credit'] ?? ''));
+            $by = isset($resource['collection']) ? (string) ($resource['by'] ?? '') : '';
+            $when = (string) ($resource['year'] ?? $resource['when']['start'] ?? '');
+            $groups[$section][$collection][] = array_filter([
+                // A year the credit already gives ("North Iowa Times, January 29, 1868") is not said twice.
+                'when' => '' !== $when && str_contains($by, $when) ? '' : $when,
+                'title' => (string) ($block['title'] ?? $resource['title'] ?? ''),
+                'by' => $by,
+            ], static fn (string $v): bool => '' !== $v);
             $rights = trim((string) ($resource['rights'] ?? ''));
             if ('' === $rights) {
                 continue;
@@ -319,35 +334,67 @@ final class StoryTimeline
             } elseif (preg_match('~public domain|no known restrictions~i', $rights)) {
                 $open = true;
             } else {
-                $restricted[$rights][] = $block['title'] ?? $ref;
+                $restricted[$rights][$collection][] = $block['title'] ?? $ref;
             }
         }
-        $sections = [];
-        foreach ($byContributor as $contributor => $photos) {
-            $sections[] = ['' !== $contributor ? 'Photographs courtesy of '.$contributor : 'Photographs', ...$photos];
+        $roll = [];
+        foreach ($groups as $heading => $byCollection) {
+            if ([] !== $byCollection) {
+                $roll[] = ['heading' => $heading, 'groups' => array_map(
+                    static fn (string $name, array $items): array => array_filter(['name' => $name, 'items' => $items]),
+                    array_map('strval', array_keys($byCollection)),
+                    array_values($byCollection),
+                )];
+            }
         }
         $note = [];
+        foreach ($restricted as $rights => $byCollection) {
+            $what = [];
+            foreach ($byCollection as $collection => $titles) {
+                // "Project Des Moines photographs" when the terms name the collection, else the titles.
+                $what[] = '' !== $collection && str_contains($rights, $collection) ? '' : implode(', ', $titles);
+            }
+            $what = implode(', ', array_filter($what));
+            $note[] = rtrim('' === $what ? $rights : $what.': '.$rights, '.').'.';
+        }
         if ($open) {
             sort($licences);
-            $note[] = ([] === $restricted ? 'All photographs are' : 'The other photographs are').' in the public domain'
-                .([] === $licences ? '.' : ' or open licensed: '.implode(', ', $licences).'.');
-        }
-        foreach ($restricted as $rights => $titles) {
-            array_unshift($note, implode(', ', $titles).': '.$rights.'.');
+            $note[] = ([] === $restricted ? 'All photographs are' : 'The others are').' in the public domain'
+                .([] === $licences ? '.' : ' or openly licensed: '.implode(', ', $licences).'.');
         }
         if (\is_string($url = $story['meta']['assetsUrl'] ?? null) && '' !== $url) {
             $note[] = 'Every photograph and source, with its licence: '.$url;
         }
         if ([] !== $note) {
-            $sections[] = ['Rights', ...$note];
+            $roll[] = ['heading' => 'Rights', 'lines' => $note];
         }
         if (($labels = array_column($story['credits'] ?? [], 'label')) !== []) {
-            $sections[] = ['Story', ...$labels];
+            $roll[] = ['heading' => 'Sources', 'lines' => $labels];
         }
-        $lines = array_sum(array_map(\count(...), $sections)) + 2 * \count($sections);
+        if (($thanks = array_values(array_filter((array) ($story['meta']['thanks'] ?? []), 'is_string'))) !== []) {
+            $roll[] = ['heading' => 'Thanks', 'lines' => $thanks];
+        }
+
+        $text = [];
+        $lines = 0;
+        foreach ($roll as $section) {
+            $block = [$section['heading']];
+            foreach ($section['groups'] ?? [] as $group) {
+                if (isset($group['name'])) {
+                    $block[] = $group['name'];
+                }
+                foreach ($group['items'] ?? [] as $item) {
+                    $block[] = implode(' · ', array_filter([self::dated($item['when'] ?? null, $item['title'] ?? null), $item['by'] ?? null]));
+                }
+            }
+            array_push($block, ...($section['lines'] ?? []));
+            $text[] = implode("\n", $block);
+            $lines += \count($block) + 2;
+        }
 
         return [
-            'text' => implode("\n\n", array_map(static fn (array $section) => implode("\n", $section), $sections)),
+            'roll' => $roll,
+            'text' => implode("\n\n", $text),
             'seconds' => max(self::CREDITS_SECONDS, round($lines * self::CREDIT_LINE_SECONDS, 1)),
         ];
     }

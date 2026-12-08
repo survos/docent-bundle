@@ -57,7 +57,7 @@ final class StoryTimelineTest extends TestCase
         self::assertFalse(StoryTimeline::isNarrated($this->story()));
 
         $json = $timelines->timeline($this->story())->toJson();
-        self::assertStringContainsString('Photographs courtesy of State Historical Society', $json);
+        self::assertStringContainsString('State Historical Society', $json);
         self::assertStringContainsString('CC BY-SA 4.0', $json);
     }
 
@@ -70,12 +70,29 @@ final class StoryTimelineTest extends TestCase
         $credits = array_values(array_filter($projection['clips'], static fn (array $c) => 'credits' === ($c['layout'] ?? null)))[0]['caption'];
         $sections = explode("\n\n", $credits);
 
-        self::assertStringStartsWith('Photographs courtesy of State Historical Society', $sections[0]);
+        self::assertStringStartsWith("Photographs\nState Historical Society", $sections[0]);
         self::assertStringNotContainsString('CC BY-SA', $sections[0], 'no licence line under each credit');
         $rights = array_values(array_filter($sections, static fn (string $s) => str_starts_with($s, 'Rights')))[0];
         self::assertStringContainsString(': Courtesy of the Society.', $rights);
-        self::assertStringContainsString('The other photographs are in the public domain or open licensed: CC BY-SA 4.0.', $rights);
+        self::assertStringContainsString('The others are in the public domain or openly licensed: CC BY-SA 4.0.', $rights);
         self::assertStringEndsWith('Every photograph and source, with its licence: https://example.org/stop#assets', $rights);
+    }
+
+    public function testRollGroupsPhotosAndNewspapersByCollectionAndEndsWithThanks(): void
+    {
+        $story = $this->story();
+        $story['resources']['stop-1'] += ['collection' => 'Fortepan US', 'by' => 'Pearl Scherrman'];
+        $story['resources']['stop-2'] = ['type' => 'page', 'collection' => 'Chronicling America', 'by' => 'North Iowa Times, January 29, 1868, page 3', 'year' => 1868] + $story['resources']['stop-2'];
+        $story['meta']['thanks'] = ['Fortepan US and the families who shared their photographs'];
+        $projection = (new StoryPlayback(new StoryTimeline(), new RemotionProjector()))->projection($story);
+        $roll = array_values(array_filter($projection['clips'], static fn (array $c) => 'credits' === ($c['layout'] ?? null)))[0]['roll'];
+
+        self::assertSame(['Photographs', 'Newspapers', 'Rights', 'Sources', 'Thanks'], array_column($roll, 'heading'));
+        self::assertSame('Fortepan US', $roll[0]['groups'][0]['name']);
+        self::assertSame('Pearl Scherrman', $roll[0]['groups'][0]['items'][0]['by']);
+        self::assertSame('Chronicling America', $roll[1]['groups'][0]['name']);
+        self::assertArrayNotHasKey('when', $roll[1]['groups'][0]['items'][0], 'the year is already in the credit');
+        self::assertSame(['Fortepan US and the families who shared their photographs'], $roll[4]['lines']);
     }
 
     public function testVoicedSceneAddsNarrationTrackAndLastsAsLongAsItsAudio(): void
