@@ -106,6 +106,16 @@ final class StoryTimelineTest extends TestCase
         self::assertSame((int) round(9.5 * 30), $audio[0]['durationFrames']);
     }
 
+    public function testTimedCaptionsMoveByTheLeadInAndReachThePlayer(): void
+    {
+        $story = $this->story(['meta' => ['voice' => ['src' => 'https://example.org/n1.mp3', 'seconds' => 9.5, 'voice' => 'omnivoice-2101'],
+            'cues' => [['text' => 'Built for travelling salesmen.', 'start' => 0.0, 'end' => 4.2]]]]);
+        $projection = (new StoryPlayback(new StoryTimeline(), new RemotionProjector()))->projection($story);
+
+        $scene = array_values(array_filter($projection['clips'], static fn (array $c) => 'The Hotel Savery' === $c['name'] && 'image' === $c['kind']))[0];
+        self::assertSame([['text' => 'Built for travelling salesmen.', 'start' => 0.8, 'end' => 5.0]], $scene['cues']);
+    }
+
     public function testClippingSceneGetsItsLayoutWithCuesAfterTheLeadIn(): void
     {
         $clipping = ['width' => 947, 'height' => 853, 'headline' => [[80, 48, 848, 50]], 'headlineAt' => 5.1,

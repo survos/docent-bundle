@@ -108,6 +108,15 @@ final class StoryTimeline
                 'caption' => $body,
                 'motion' => self::MOTIONS[++$i % \count(self::MOTIONS)],
             ];
+            // Closed captions timed to the recording (meta.cues: text, start, end in seconds of narration) play
+            // in place of the caption split evenly over the scene; they move by the silence before it starts.
+            if (null !== $voice && \is_array($cues = $block['meta']['cues'] ?? null) && [] !== $cues) {
+                $scene['cues'] = array_map(static fn (array $c): array => [
+                    'text' => (string) $c['text'],
+                    'start' => round((float) $c['start'] + self::VOICE_LEAD, 2),
+                    'end' => round((float) $c['end'] + self::VOICE_LEAD, 2),
+                ], array_values($cues));
+            }
             // A newspaper clipping (meta.clipping: boxes on the image, cues in seconds of narration) gets
             // otio-bundle's `clipping` layout; its cues move by the silence before the narration starts.
             if (null !== $voice && \is_array($clipping = $block['meta']['clipping'] ?? null)) {
