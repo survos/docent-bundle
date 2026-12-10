@@ -9,7 +9,7 @@ use Survos\Otio\Timeline;
 use Survos\Otio\TimeRange;
 
 /**
- * A story-contract (story.v1) document as an OTIO timeline: a title card, one clip per media
+ * A story-contract (story.v1) document as an OTIO timeline: a title card, one clip per shot of each media
  * block, chapter cards for `section` blocks, rolling credits.
  *
  * A/B rolled so photos dissolve into each other. Each block's narration is its closed caption;
@@ -42,6 +42,10 @@ final class StoryTimeline
     private const string VOICE_TARGET = 'narration:';
     /** How long a clipping scene's pull quote stays up, fade-in included, before the next scene dissolves in. */
     private const float PULL_QUOTE_SECONDS = 4.0;
+    /** Shortest a shot within a scene may stay up; a shorter one is dropped. */
+    private const float MIN_SHOT_SECONDS = 2.5;
+    /** How long a picture placed after a scene's last line holds once the narration has ended. */
+    private const float TRAILING_SHOT_SECONDS = 3.0;
     /** Longest block body played as narration; longer source text is excerpted. */
     private const int NARRATION_MAX_WORDS = 45;
 
@@ -53,6 +57,39 @@ final class StoryTimeline
         ['fromScale' => 1.32, 'toScale' => 1.0, 'fromX' => 50, 'toX' => 50, 'fromY' => 30, 'toY' => 55],
         ['fromScale' => 1.15, 'toScale' => 1.3, 'fromX' => 70, 'toX' => 30, 'fromY' => 55, 'toY' => 45],
     ];
+
+    /**
+     * The camera move for a picture. A picture with faces (resource `faces`: boxes [left, top, right, bottom]
+     * as fractions of the image) is framed on them: the move anchors on the faces' centre, so they stay in
+     * the frame, and zooms no further than keeps every face in view. Push in on even shots, ease out on odd
+     * ones. A picture without faces takes the next of the stock moves.
+     *
+     * @param array<string, mixed> $resource
+     *
+     * @return array{fromScale: float, toScale: float, fromX: float, toX: float, fromY: float, toY: float}
+     */
+    public static function motion(array $resource, int $i): array
+    {
+        $faces = array_values(array_filter(
+            (array) ($resource['faces'] ?? []),
+            static fn ($f): bool => \is_array($f) && 4 === \count($f),
+        ));
+        if ([] === $faces) {
+            return self::MOTIONS[$i % \count(self::MOTIONS)];
+        }
+        $left = min(array_column($faces, 0));
+        $top = min(array_column($faces, 1));
+        $right = max(array_column($faces, 2));
+        $bottom = max(array_column($faces, 3));
+        $x = round(100 * ($left + $right) / 2, 1);
+        $y = round(100 * ($top + $bottom) / 2, 1);
+        // Scaling by s about the faces' centre shows 1/s of the frame: keep the faces plus a margin inside it.
+        $span = max($right - $left, $bottom - $top, 0.01);
+        $zoom = round(max(1.06, min(1.4, 0.8 / $span)), 2);
+        [$from, $to] = 0 === $i % 2 ? [1.0, $zoom] : [$zoom, 1.0];
+
+        return ['fromScale' => $from, 'toScale' => $to, 'fromX' => $x, 'toX' => $x, 'fromY' => $y, 'toY' => $y];
+    }
 
     /** @param array<string, mixed> $story a served story.v1 document, resources filled */
     public function timeline(array $story): Timeline
@@ -71,7 +108,7 @@ final class StoryTimeline
             'layout' => 'title',
             'eyebrow' => $story['subtitle'] ?? '',
             'caption' => $story['dek'] ?? '',
-            'motion' => self::MOTIONS[0],
+            'motion' => self::motion($story['resources'][$first] ?? [], 0),
         ]);
 
         $i = 0;
@@ -87,47 +124,75 @@ final class StoryTimeline
             if (!self::filmable($story, $block)) {
                 continue;
             }
-            $ref = $block['media'][0]['ref'];
+            $voice = $block['meta']['voice'] ?? null;
+            $shots = null !== $voice ? self::shots($story, $block, (float) $voice['seconds']) : [];
+            if ([] === $shots) {
+                $shots = [['ref' => $block['media'][0]['ref'], 'at' => 0.0, 'clipping' => true]];
+            }
             if (null !== $pending) {
-                $clips[] = $this->clip($pending, $ref, self::CHAPTER_SECONDS, [
+                $clips[] = $this->clip($pending, $shots[0]['ref'], self::CHAPTER_SECONDS, [
                     'layout' => 'title',
                     'eyebrow' => 'Chapter '.++$chapter,
-                    'motion' => self::MOTIONS[$i % \count(self::MOTIONS)],
+                    'motion' => self::motion($story['resources'][$shots[0]['ref']] ?? [], $i),
                 ]);
                 $pending = null;
             }
             $body = self::excerpt(trim(strip_tags((string) ($block['body'] ?? ''))));
-            $voice = $block['meta']['voice'] ?? null;
             // A voiced scene lasts as long as its narration, plus a breath before and after.
-            $seconds = null !== $voice ? round($voice['seconds'] + self::VOICE_LEAD + self::VOICE_TAIL, 2) : $this->readingSeconds($body);
-            $scene = [
-                // A lower third names the scene and its year; the narration plays as closed captions.
-                // Contributors roll at the end.
-                'layout' => 'lower-third',
-                'eyebrow' => (string) ($story['resources'][$ref]['year'] ?? ''),
-                'caption' => $body,
-                'motion' => self::MOTIONS[++$i % \count(self::MOTIONS)],
-            ];
-            // Closed captions timed to the recording (meta.cues: text, start, end in seconds of narration) play
-            // in place of the caption split evenly over the scene; they move by the silence before it starts.
-            if (null !== $voice && \is_array($cues = $block['meta']['cues'] ?? null) && [] !== $cues) {
-                $scene['cues'] = array_map(static fn (array $c): array => [
-                    'text' => (string) $c['text'],
-                    'start' => round((float) $c['start'] + self::VOICE_LEAD, 2),
-                    'end' => round((float) $c['end'] + self::VOICE_LEAD, 2),
-                ], array_values($cues));
+            $total = null !== $voice ? round($voice['seconds'] + self::VOICE_LEAD + self::VOICE_TAIL, 2) : $this->readingSeconds($body);
+            $cues = null !== $voice && \is_array($c = $block['meta']['cues'] ?? null) ? array_values($c) : [];
+            $clipping = null !== $voice && \is_array($c = $block['meta']['clipping'] ?? null) ? $c : null;
+            if (null !== $voice && end($shots)['at'] >= (float) $voice['seconds'] && \count($shots) > 1) {
+                $total += self::TRAILING_SHOT_SECONDS;
             }
-            // A newspaper clipping (meta.clipping: boxes on the image, cues in seconds of narration) gets
-            // otio-bundle's `clipping` layout; its cues move by the silence before the narration starts.
-            if (null !== $voice && \is_array($clipping = $block['meta']['clipping'] ?? null)) {
-                $clipping = self::shiftCues($clipping, self::VOICE_LEAD);
-                $scene = ['layout' => 'clipping', 'clipping' => $clipping] + $scene;
-                // Hold the scene until the pull quote has been up long enough to read, before the dissolve.
-                if (isset($clipping['pullAt'])) {
-                    $seconds = max($seconds, round($clipping['pullAt'] + self::PULL_QUOTE_SECONDS + self::CROSSFADE_SECONDS, 2));
+
+            // A scene shows its shots in script order. Each shot after the first dissolves in as the line it
+            // sits above begins (half the dissolve before, half after). The scene's narration is one recording,
+            // carried by the first shot, so cutting between shots never moves the voice.
+            $last = \count($shots) - 1;
+            foreach ($shots as $n => $shot) {
+                // Where this clip starts and ends, in seconds from the scene's start.
+                $offset = 0 === $n ? 0.0 : self::VOICE_LEAD + $shot['at'] - self::CROSSFADE_SECONDS / 2;
+                $end = $n < $last ? self::VOICE_LEAD + $shots[$n + 1]['at'] + self::CROSSFADE_SECONDS / 2 : $total;
+                $ref = $shot['ref'];
+                $scene = [
+                    // A lower third names the scene and its year; the narration plays as closed captions.
+                    // Contributors roll at the end.
+                    'layout' => 'lower-third',
+                    // The picture's date, as precise as its resource knows it ("Jan. 1940", "Feb. 4, 1965").
+                    'eyebrow' => self::dateLabel($story['resources'][$ref] ?? []),
+                    'caption' => $body,
+                    'motion' => self::motion($story['resources'][$ref] ?? [], ++$i),
+                ];
+                // Closed captions timed to the recording (meta.cues: text, start, end in seconds of narration)
+                // play in place of the caption split evenly over the scene: the ones under this shot, on its clock.
+                $shift = self::VOICE_LEAD - $offset;
+                $seconds = $end - $offset;
+                $mine = array_values(array_filter($cues, static fn (array $c): bool => (float) $c['end'] + $shift > 0 && (float) $c['start'] + $shift < $seconds));
+                if ([] !== $mine) {
+                    $scene['cues'] = array_map(static fn (array $c): array => [
+                        'text' => (string) $c['text'],
+                        'start' => round(max(0.0, (float) $c['start'] + $shift), 2),
+                        'end' => round((float) $c['end'] + $shift, 2),
+                    ], $mine);
                 }
+                // A newspaper clipping (meta.clipping: boxes on the page, cues in seconds of narration) belongs to
+                // the shot that carries the quote, and gets otio-bundle's `clipping` layout on that shot's clock.
+                if (null !== $clipping && $shot['clipping']) {
+                    $moved = self::shiftCues($clipping, $shift);
+                    // Hold the scene's last shot until the pull quote has been up long enough to read.
+                    $held = $n === $last && isset($moved['pullAt'])
+                        ? max($seconds, $moved['pullAt'] + self::PULL_QUOTE_SECONDS + self::CROSSFADE_SECONDS)
+                        : $seconds;
+                    // Cues timed to an earlier recording, or to lines under another shot, would fall outside this
+                    // shot: show the page without its highlights rather than fail the whole film.
+                    if (self::cuesWithin($moved, $held)) {
+                        $scene = ['layout' => 'clipping', 'clipping' => $moved] + $scene;
+                        $seconds = $held;
+                    }
+                }
+                $clips[] = $this->clip($block['title'] ?? '', $ref, round($seconds, 2), $scene, 0 === $n ? $voice : null);
             }
-            $clips[] = $this->clip($block['title'] ?? '', $ref, $seconds, $scene, $voice);
         }
 
         $roll = $this->creditRoll($story, $mediaBlocks);
@@ -151,6 +216,130 @@ final class StoryTimeline
                 'children' => $this->dissolve($clips),
             ],
         ], \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES));
+    }
+
+    /**
+     * A voiced block's shots in script order: each picture a line places (lines[].media) and the second of narration
+     * it comes in at, the start of the first voiced line after it (meta.voice.parts: line, start). A picture after
+     * the last voiced line comes in as the narration ends and holds for a beat; of two pictures placed before the
+     * same line only the later one is shown. A shot shorter than MIN_SHOT_SECONDS is dropped, so pictures never
+     * flicker. `clipping` marks the shot that carries the block's quote (a media entry with `quote`), which
+     * meta.clipping's boxes belong to.
+     *
+     * Empty when the block's lines place no pictures: the caller falls back to the block's first picture.
+     *
+     * @param array<string, mixed> $story
+     * @param array<string, mixed> $block
+     *
+     * @return list<array{ref: string, at: float, clipping: bool}>
+     */
+    private static function shots(array $story, array $block, float $voiceSeconds): array
+    {
+        $starts = [];
+        foreach ($block['meta']['voice']['parts'] ?? [] as $part) {
+            $id = $part['line'] ?? $part['id'] ?? null;
+            if (null !== $id && isset($part['start'])) {
+                $starts[(string) $id] = (float) $part['start'];
+            }
+        }
+        $quoted = [];
+        foreach ($block['media'] ?? [] as $media) {
+            if (isset($media['ref'], $media['quote'])) {
+                $quoted[$media['ref']] = true;
+            }
+        }
+
+        $shots = [];
+        $waiting = null;
+        foreach ($block['lines'] ?? [] as $line) {
+            foreach ((array) ($line['media'] ?? []) as $ref) {
+                $ref = \is_array($ref) ? ($ref['ref'] ?? null) : $ref;
+                if (\is_string($ref) && self::hasImage($story, $ref)) {
+                    $waiting = $ref;
+                }
+            }
+            if (null !== $waiting && isset($starts[(string) ($line['id'] ?? '')])) {
+                $shots[] = ['ref' => $waiting, 'at' => [] === $shots ? 0.0 : $starts[(string) $line['id']], 'clipping' => isset($quoted[$waiting])];
+                $waiting = null;
+            }
+        }
+        if (null !== $waiting) {
+            $shots[] = ['ref' => $waiting, 'at' => [] === $shots ? 0.0 : $voiceSeconds, 'clipping' => isset($quoted[$waiting])];
+        }
+
+        // Drop shots too short to register; the one before holds instead.
+        $kept = [];
+        foreach ($shots as $n => $shot) {
+            $next = $shots[$n + 1]['at'] ?? $voiceSeconds + self::VOICE_TAIL + self::TRAILING_SHOT_SECONDS;
+            if ([] === $kept || $next - $shot['at'] >= self::MIN_SHOT_SECONDS) {
+                $kept[] = $shot;
+            }
+        }
+        if ([] !== $kept && !\in_array(true, array_column($kept, 'clipping'), true)) {
+            $kept[0]['clipping'] = true;
+        }
+
+        return $kept;
+    }
+
+    /**
+     * True when every time in a clipping (headline, quote lines, pull quote, speaker) falls within a clip of $seconds.
+     *
+     * @param array<string, mixed> $clipping
+     */
+    private static function cuesWithin(array $clipping, float $seconds): bool
+    {
+        $times = array_filter([
+            $clipping['headlineAt'] ?? null,
+            $clipping['pullAt'] ?? null,
+            $clipping['speaker']['at'] ?? null,
+            $clipping['speaker']['end'] ?? null,
+            ...array_merge(...array_map(static fn (array $l): array => [$l['start'] ?? null, $l['end'] ?? null], $clipping['lines'] ?? [])),
+        ], static fn (mixed $t): bool => null !== $t);
+        foreach ($times as $t) {
+            if ((float) $t < 0 || (float) $t > $seconds) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private const array MONTHS = ['Jan.', 'Feb.', 'March', 'April', 'May', 'June', 'July', 'Aug.', 'Sept.', 'Oct.', 'Nov.', 'Dec.'];
+
+    /**
+     * A picture's date for the screen, at the precision its resource gives (`when`: start, precision): "Feb. 4, 1965"
+     * for a day, "Jan. 1940" for a month, "1940" for a year, "c. 1940" when circa. Falls back to `year`; empty
+     * when the date is unknown.
+     *
+     * @param array<string, mixed> $resource
+     */
+    public static function dateLabel(array $resource): string
+    {
+        $when = \is_array($resource['when'] ?? null) ? $resource['when'] : [];
+        if (isset($when['label']) && '' !== (string) $when['label']) {
+            return (string) $when['label'];
+        }
+        $start = (string) ($when['start'] ?? $resource['year'] ?? '');
+        if (1 !== preg_match('/^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?/', $start, $m)) {
+            return '';
+        }
+        $month = isset($m[2]) && '' !== $m[2] ? self::MONTHS[(int) $m[2] - 1] ?? null : null;
+        $label = match (true) {
+            null !== $month && isset($m[3]) && '' !== $m[3] => \sprintf('%s %d, %s', $month, (int) $m[3], $m[1]),
+            null !== $month => "$month $m[1]",
+            default => $m[1],
+        };
+
+        return ($when['circa'] ?? false) ? "c. $label" : $label;
+    }
+
+    /** @param array<string, mixed> $story */
+    private static function hasImage(array $story, string $ref): bool
+    {
+        $resource = $story['resources'][$ref] ?? null;
+
+        return null !== $resource && (isset($resource['image']) || isset($resource['thumb']));
     }
 
     /**
@@ -288,10 +477,44 @@ final class StoryTimeline
             // Folio rows give a sized `image`; Curatescape stops only a full-size `thumb`.
             $url = $resource['image'] ?? $resource['thumb'] ?? throw new \DomainException(\sprintf('No image for "%s".', $ref));
 
-            // No per-photo credit on screen: "Waverly Public Library" under a drugstore reads as the
-            // subject. Contributors are thanked in the rolling credits instead.
-            return ['id' => $ref, 'url' => $url, 'kind' => 'image'];
+            // Every picture carries its source and date on screen (the player's small credit line), so a 1940
+            // photograph is never taken for the 1970s it may sit under. "Waverly Public Library" alone under a
+            // drugstore read as the subject; with its date and the photographer it reads as a credit.
+            // A drawing made after the picture (resource `drawn.url`): the player dissolves from the scan to it,
+            // so the picture is first seen as the paper printed it.
+            $drawn = \is_string($resource['drawn']['url'] ?? null) ? $resource['drawn']['url'] : null;
+
+            return array_filter(['id' => $ref, 'url' => $url, 'kind' => 'image', 'credit' => self::sourceLine($resource), 'drawn' => $drawn]);
         };
+    }
+
+    /**
+     * A picture's on-screen source line: who made it, where it is held, and when, from the resource's `by`,
+     * `collection` and `year`: "Arthur Rothstein, Farm Security Administration · Library of Congress, 1940",
+     * "Jed. Hotchkiss · Library of Congress, 1866". When `by` already names the collection and year, as a newspaper
+     * citation does ("Rappahannock News, February 4, 1965, page 1"), it stands alone. Without a year or without any
+     * source the picture gets no line: an undated credit is not shown rather than guessed.
+     *
+     * @param array<string, mixed> $resource
+     */
+    public static function sourceLine(array $resource): ?string
+    {
+        // A short credit written for the screen ("Arthur Rothstein, FSA") wins over one built from the fields.
+        if ('' !== $byline = trim((string) ($resource['byline'] ?? ''))) {
+            return $byline;
+        }
+        $by = trim((string) ($resource['by'] ?? ''));
+        $collection = trim((string) ($resource['collection'] ?? ''));
+        $year = trim((string) ($resource['year'] ?? $resource['when']['start'] ?? ''));
+        if ('' === $year || ('' === $by && '' === $collection)) {
+            return null;
+        }
+        $year = substr($year, 0, 4);
+        $who = '' !== $collection && !str_contains($by, $collection)
+            ? implode(' · ', array_filter([$by, $collection], static fn (string $v): bool => '' !== $v))
+            : $by;
+
+        return str_contains($who, $year) ? $who : "$who, $year";
     }
 
     /**
@@ -316,8 +539,16 @@ final class StoryTimeline
         $groups = ['Photographs' => [], 'Newspapers' => []];
         $licences = $restricted = $seen = [];
         $open = false;
+        $refs = [];
         foreach ($mediaBlocks as $block) {
-            $ref = $block['media'][0]['ref'];
+            foreach ($block['media'] ?? [] as $media) {
+                if (isset($media['ref']) && self::hasImage($story, (string) $media['ref'])) {
+                    // Each picture is credited under the scene it appears in.
+                    $refs[] = [(string) $media['ref'], (string) ($block['title'] ?? '')];
+                }
+            }
+        }
+        foreach ($refs as [$ref, $scene]) {
             if (isset($seen[$ref])) {
                 continue;
             }
@@ -330,7 +561,7 @@ final class StoryTimeline
             $groups[$section][$collection][] = array_filter([
                 // A year the credit already gives ("North Iowa Times, January 29, 1868") is not said twice.
                 'when' => '' !== $when && str_contains($by, $when) ? '' : $when,
-                'title' => (string) ($block['title'] ?? $resource['title'] ?? ''),
+                'title' => '' !== $scene ? $scene : (string) ($resource['title'] ?? ''),
                 'by' => $by,
             ], static fn (string $v): bool => '' !== $v);
             $rights = trim((string) ($resource['rights'] ?? ''));
@@ -343,7 +574,7 @@ final class StoryTimeline
             } elseif (preg_match('~public domain|no known restrictions~i', $rights)) {
                 $open = true;
             } else {
-                $restricted[$rights][$collection][] = $block['title'] ?? $ref;
+                $restricted[$rights][$collection][] = '' !== $scene ? $scene : $ref;
             }
         }
         $roll = [];

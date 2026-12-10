@@ -143,6 +143,20 @@ final class StoryTimelineTest extends TestCase
         self::assertSame([4.8, 8.3], [$scene['clipping']['speaker']['at'], $scene['clipping']['speaker']['end']]);
     }
 
+    public function testFacesAnchorTheCameraMove(): void
+    {
+        // The 1965 courthouse photo: two faces near the top, at the left and right edges.
+        $faces = [[0.080, 0.113, 0.145, 0.178], [0.804, 0.129, 0.871, 0.197]];
+        $in = StoryTimeline::motion(['faces' => $faces], 0);
+        self::assertSame([47.6, 15.5], [$in['toX'], $in['toY']]);
+        self::assertSame([1.0, 1.06], [$in['fromScale'], $in['toScale']]); // wide apart: barely zoom
+
+        $one = StoryTimeline::motion(['faces' => [[0.56, 0.40, 0.64, 0.53]]], 1);
+        self::assertSame([1.4, 1.0, 60.0, 46.5], [$one['fromScale'], $one['toScale'], $one['fromX'], $one['fromY']]);
+
+        self::assertSame(StoryTimeline::motion([], 3), StoryTimeline::motion(['faces' => []], 3));
+    }
+
     public function testStoryWithoutPicturesIsRefused(): void
     {
         $this->expectException(\DomainException::class);
