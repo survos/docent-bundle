@@ -64,16 +64,25 @@ final class StoryTimeline
      * the frame, and zooms no further than keeps every face in view. Push in on even shots, ease out on odd
      * ones. A picture without faces takes the next of the stock moves.
      *
-     * @param array<string, mixed> $resource
+     * The script can direct the shot instead, with the picture line's notes: focus=x,y (percent of the image
+     * from its top left) aims the camera, and move= (push-in, pull-out, pan-left/right, tilt-up/down, hold, at
+     * /slow, /med or /fast) says how it moves. Either alone works: focus without a move pushes in or eases out
+     * as faces do; a move without focus aims at the faces, or the centre.
+     *
+     * @param array<string, mixed>                 $resource
+     * @param array{move?: string, focus?: string} $direction
      *
      * @return array{fromScale: float, toScale: float, fromX: float, toX: float, fromY: float, toY: float}
      */
-    public static function motion(array $resource, int $i): array
+    public static function motion(array $resource, int $i, array $direction = []): array
     {
         $faces = array_values(array_filter(
             (array) ($resource['faces'] ?? []),
             static fn ($f): bool => \is_array($f) && 4 === \count($f),
         ));
+        if (isset($direction['move']) || isset($direction['focus'])) {
+            return self::directed($faces, $i, (string) ($direction['move'] ?? ''), (string) ($direction['focus'] ?? ''));
+        }
         if ([] === $faces) {
             return self::MOTIONS[$i % \count(self::MOTIONS)];
         }
@@ -91,6 +100,47 @@ final class StoryTimeline
         return ['fromScale' => $from, 'toScale' => $to, 'fromX' => $x, 'toX' => $x, 'fromY' => $y, 'toY' => $y];
     }
 
+    /** How far each speed zooms. */
+    private const SPEEDS = ['slow' => 1.12, 'med' => 1.25, 'fast' => 1.4];
+
+    /**
+     * A move the script directs (see motion()).
+     *
+     * @param list<array> $faces
+     *
+     * @return array{fromScale: float, toScale: float, fromX: float, toX: float, fromY: float, toY: float}
+     */
+    private static function directed(array $faces, int $i, string $move, string $focus): array
+    {
+        if (1 === preg_match('/^(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)$/', $focus, $m)) {
+            [$x, $y] = [min(100.0, (float) $m[1]), min(100.0, (float) $m[2])];
+        } elseif ([] !== $faces) {
+            $x = 100 * (min(array_column($faces, 0)) + max(array_column($faces, 2))) / 2;
+            $y = 100 * (min(array_column($faces, 1)) + max(array_column($faces, 3))) / 2;
+        } else {
+            [$x, $y] = [50.0, 50.0];
+        }
+        [$x, $y] = [round($x, 1), round($y, 1)];
+        [$kind, $speed] = array_pad(explode('/', $move, 2), 2, 'med');
+        $zoom = self::SPEEDS[$speed] ?? self::SPEEDS['med'];
+        // A pan or tilt travels this far either side of the focus, in percent of the image.
+        $travel = round(60 * ($zoom - 1), 1);
+
+        return match ($kind) {
+            'hold' => ['fromScale' => 1.0, 'toScale' => 1.0, 'fromX' => $x, 'toX' => $x, 'fromY' => $y, 'toY' => $y],
+            'push-in' => ['fromScale' => 1.0, 'toScale' => $zoom, 'fromX' => $x, 'toX' => $x, 'fromY' => $y, 'toY' => $y],
+            'pull-out' => ['fromScale' => $zoom, 'toScale' => 1.0, 'fromX' => $x, 'toX' => $x, 'fromY' => $y, 'toY' => $y],
+            'pan-left' => ['fromScale' => $zoom, 'toScale' => $zoom, 'fromX' => min(100, $x + $travel), 'toX' => max(0, $x - $travel), 'fromY' => $y, 'toY' => $y],
+            'pan-right' => ['fromScale' => $zoom, 'toScale' => $zoom, 'fromX' => max(0, $x - $travel), 'toX' => min(100, $x + $travel), 'fromY' => $y, 'toY' => $y],
+            'tilt-up' => ['fromScale' => $zoom, 'toScale' => $zoom, 'fromX' => $x, 'toX' => $x, 'fromY' => min(100, $y + $travel), 'toY' => max(0, $y - $travel)],
+            'tilt-down' => ['fromScale' => $zoom, 'toScale' => $zoom, 'fromX' => $x, 'toX' => $x, 'fromY' => max(0, $y - $travel), 'toY' => min(100, $y + $travel)],
+            // Focus alone: push in on even shots, ease out on odd ones, as with faces.
+            default => 0 === $i % 2
+                ? ['fromScale' => 1.0, 'toScale' => $zoom, 'fromX' => $x, 'toX' => $x, 'fromY' => $y, 'toY' => $y]
+                : ['fromScale' => $zoom, 'toScale' => 1.0, 'fromX' => $x, 'toX' => $x, 'fromY' => $y, 'toY' => $y],
+        };
+    }
+
     /** @param array<string, mixed> $story a served story.v1 document, resources filled */
     public function timeline(array $story): Timeline
     {
@@ -103,7 +153,9 @@ final class StoryTimeline
             throw new \DomainException(sprintf('Story "%s" has no media blocks to film.', $story['id']));
         }
 
-        $first = $mediaBlocks[0]['media'][0]['ref'];
+        // The title and credits play over a picture: the first and last that is not a map, whose `image` is data.
+        $pictures = array_values(array_filter($mediaBlocks, static fn (array $b): bool => 'map' !== ($story['resources'][$b['media'][0]['ref']]['type'] ?? null))) ?: $mediaBlocks;
+        $first = $pictures[0]['media'][0]['ref'];
         $clips[] = $this->clip($story['title'], $first, self::TITLE_SECONDS, [
             'layout' => 'title',
             'eyebrow' => $story['subtitle'] ?? '',
@@ -162,7 +214,7 @@ final class StoryTimeline
                     // The picture's date, as precise as its resource knows it ("Jan. 1940", "Feb. 4, 1965").
                     'eyebrow' => self::dateLabel($story['resources'][$ref] ?? []),
                     'caption' => $body,
-                    'motion' => self::motion($story['resources'][$ref] ?? [], ++$i),
+                    'motion' => self::motion($story['resources'][$ref] ?? [], ++$i, $shot['direction'] ?? []),
                 ];
                 // Closed captions timed to the recording (meta.cues: text, start, end in seconds of narration)
                 // play in place of the caption split evenly over the scene: the ones under this shot, on its clock.
@@ -191,12 +243,17 @@ final class StoryTimeline
                         $seconds = $held;
                     }
                 }
+                // A map (a resource of type `map` with its settings in `map`) plays as otio-bundle's `map` layout:
+                // counties, a dot per named county, and a year counter over the shot.
+                if (null !== $map = self::mapScene($story['resources'][$ref] ?? [])) {
+                    $scene = ['layout' => 'map', 'map' => $map] + $scene;
+                }
                 $clips[] = $this->clip($block['title'] ?? '', $ref, round($seconds, 2), $scene, 0 === $n ? $voice : null);
             }
         }
 
         $roll = $this->creditRoll($story, $mediaBlocks);
-        $clips[] = $this->clip($story['title'], end($mediaBlocks)['media'][0]['ref'], $roll['seconds'], [
+        $clips[] = $this->clip($story['title'], end($pictures)['media'][0]['ref'], $roll['seconds'], [
             'layout' => 'credits',
             'eyebrow' => 'Credits',
             'caption' => $roll['text'],
@@ -251,20 +308,23 @@ final class StoryTimeline
 
         $shots = [];
         $waiting = null;
+        $direction = [];
         foreach ($block['lines'] ?? [] as $line) {
             foreach ((array) ($line['media'] ?? []) as $ref) {
                 $ref = \is_array($ref) ? ($ref['ref'] ?? null) : $ref;
                 if (\is_string($ref) && self::hasImage($story, $ref)) {
                     $waiting = $ref;
+                    // The picture line's camera notes (move=, focus=) direct its shot.
+                    $direction = array_intersect_key((array) ($line['direction'] ?? []), ['move' => true, 'focus' => true]);
                 }
             }
             if (null !== $waiting && isset($starts[(string) ($line['id'] ?? '')])) {
-                $shots[] = ['ref' => $waiting, 'at' => [] === $shots ? 0.0 : $starts[(string) $line['id']], 'clipping' => isset($quoted[$waiting])];
+                $shots[] = ['ref' => $waiting, 'at' => [] === $shots ? 0.0 : $starts[(string) $line['id']], 'clipping' => isset($quoted[$waiting]), 'direction' => $direction];
                 $waiting = null;
             }
         }
         if (null !== $waiting) {
-            $shots[] = ['ref' => $waiting, 'at' => [] === $shots ? 0.0 : $voiceSeconds, 'clipping' => isset($quoted[$waiting])];
+            $shots[] = ['ref' => $waiting, 'at' => [] === $shots ? 0.0 : $voiceSeconds, 'clipping' => isset($quoted[$waiting]), 'direction' => $direction];
         }
 
         // Drop shots too short to register; the one before holds instead.
@@ -280,6 +340,47 @@ final class StoryTimeline
         }
 
         return $kept;
+    }
+
+    /**
+     * A map resource's player settings: `image` is the county shapes (us-atlas TopoJSON) and `map` holds what to
+     * draw: `area` and `fit` (FIPS prefixes), `counties` (FIPS, or {fips, label, side, values}), the census `years`,
+     * `data` (a county-population/1 file), and optionally `places` ({name, lon, lat}), `title`, `palette`, and
+     * `from` and `to`, the seconds of the shot the counter starts and ends at, `style` (density, the default, or
+     * proportional) and `perDot` (people per dot; a county may carry its own).
+     * Null when the resource is not a map.
+     *
+     * @param array<string, mixed> $resource
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function mapScene(array $resource): ?array
+    {
+        $map = $resource['map'] ?? null;
+        $shapes = $resource['image'] ?? $resource['url'] ?? null;
+        if ('map' !== ($resource['type'] ?? null) || !\is_array($map) || !\is_string($shapes)) {
+            return null;
+        }
+        $fips = static fn (mixed $v): array => array_values(array_map('strval', (array) $v));
+
+        return array_filter([
+            'shapes' => ['url' => $shapes],
+            'data' => \is_string($map['data'] ?? null) ? ['url' => $map['data']] : null,
+            'area' => $fips($map['area'] ?? []),
+            'fit' => isset($map['fit']) ? $fips($map['fit']) : null,
+            'counties' => array_values(array_map(
+                static fn (mixed $c): array => \is_array($c) ? ['fips' => (string) ($c['fips'] ?? '')] + $c : ['fips' => (string) $c],
+                (array) ($map['counties'] ?? []),
+            )),
+            'years' => array_values(array_map('intval', (array) ($map['years'] ?? []))),
+            'places' => $map['places'] ?? null,
+            'style' => $map['style'] ?? null,
+            'perDot' => is_numeric($map['perDot'] ?? null) ? (float) $map['perDot'] : null,
+            'from' => is_numeric($map['from'] ?? null) ? (float) $map['from'] : null,
+            'to' => is_numeric($map['to'] ?? null) ? (float) $map['to'] : null,
+            'title' => $map['title'] ?? null,
+            'palette' => $map['palette'] ?? null,
+        ], static fn (mixed $v): bool => null !== $v);
     }
 
     /**
@@ -518,13 +619,16 @@ final class StoryTimeline
     }
 
     /**
-     * Rolling end credits, in sections: the photographs shown, then the newspapers, each grouped by the collection
-     * they come from (a resource's `collection`, else its whole `credit`) and listing what each one is in the film,
-     * its year and who made it (`by`); then one note on rights; then the story's sources; then `meta.thanks`.
+     * Rolling end credits, written to be read rather than generated: each maker is named once, not once per picture.
      *
-     * Photos in the public domain or under an open licence are covered by a single rights line naming the licences
-     * used (CC BY asks for the licence to be named); anything used by permission is named with its terms, so the
-     * note never claims more than is true; `meta.assetsUrl`, when given, says where each one is listed in full.
+     * - Photographs: grouped by collection, each photographer once with the years of their pictures. A picture's
+     *   `by` is cut back to the maker ("Ray Dilley, Rappahannock News, March 6, 1975" is Ray Dilley); pictures with
+     *   no named maker add "staff photographers". Newspaper pages are not listed here: the sources list them.
+     * - From the {paper}: the story's sources that cite a newspaper ("Paper (Place), Month D, YYYY, page N: title"),
+     *   one dated line each in date order, the paper named once in the heading, repeats and "(continued)" folded.
+     * - Other sources: the rest, except a photograph's own catalogue record, already credited above.
+     * - Rights: one note; a "used by permission" note is left out when Thanks already thanks that collection for it.
+     * - Thanks: `meta.thanks`.
      *
      * `roll` is the structure otio-bundle's `credits` layout sets; `text` is the same roll as plain text, sections
      * separated by a blank line and headed by their first line, for players that only read the caption.
@@ -536,82 +640,118 @@ final class StoryTimeline
      */
     private function creditRoll(array $story, array $mediaBlocks): array
     {
-        $groups = ['Photographs' => [], 'Newspapers' => []];
-        $licences = $restricted = $seen = [];
-        $open = false;
         $refs = [];
         foreach ($mediaBlocks as $block) {
             foreach ($block['media'] ?? [] as $media) {
                 if (isset($media['ref']) && self::hasImage($story, (string) $media['ref'])) {
-                    // Each picture is credited under the scene it appears in.
-                    $refs[] = [(string) $media['ref'], (string) ($block['title'] ?? '')];
+                    $refs[(string) $media['ref']] = true;
                 }
             }
         }
-        foreach ($refs as [$ref, $scene]) {
-            if (isset($seen[$ref])) {
-                continue;
-            }
-            $seen[$ref] = true;
+        $makers = $staff = $licences = $restricted = $openFrom = [];
+        $open = false;
+        foreach (array_keys($refs) as $ref) {
             $resource = $story['resources'][$ref] ?? [];
-            $section = 'page' === ($resource['type'] ?? null) ? 'Newspapers' : 'Photographs';
             $collection = trim((string) ($resource['collection'] ?? $resource['credit'] ?? ''));
-            $by = isset($resource['collection']) ? (string) ($resource['by'] ?? '') : '';
-            $when = (string) ($resource['year'] ?? $resource['when']['start'] ?? '');
-            $groups[$section][$collection][] = array_filter([
-                // A year the credit already gives ("North Iowa Times, January 29, 1868") is not said twice.
-                'when' => '' !== $when && str_contains($by, $when) ? '' : $when,
-                'title' => '' !== $scene ? $scene : (string) ($resource['title'] ?? ''),
-                'by' => $by,
-            ], static fn (string $v): bool => '' !== $v);
             $rights = trim((string) ($resource['rights'] ?? ''));
-            if ('' === $rights) {
+            if ('' !== $rights) {
+                if (preg_match('~\b(CC0|CC BY(?:-SA)?\s*[\d.]+)~i', $rights, $m)) {
+                    $open = true;
+                    $openFrom[$collection] = true;
+                    $licences[strtoupper($m[1])] = strtoupper($m[1]);
+                } elseif (preg_match('~public domain|no known restrictions~i', $rights)) {
+                    $open = true;
+                    $openFrom[$collection] = true;
+                } else {
+                    $restricted[$rights][$collection] = true;
+                }
+            }
+            if (\in_array($resource['type'] ?? null, ['page', 'map'], true)) { // a page is a source, a map a graphic: neither is a photograph
                 continue;
             }
-            if (preg_match('~\b(CC0|CC BY(?:-SA)?\s*[\d.]+)~i', $rights, $m)) {
-                $open = true;
-                $licences[strtoupper($m[1])] = strtoupper($m[1]);
-            } elseif (preg_match('~public domain|no known restrictions~i', $rights)) {
-                $open = true;
-            } else {
-                $restricted[$rights][$collection][] = '' !== $scene ? $scene : $ref;
+            $maker = self::maker((string) ($resource['by'] ?? ''), $collection);
+            $year = (string) ($resource['year'] ?? substr((string) ($resource['when']['start'] ?? ''), 0, 4));
+            if ('' === $maker) {
+                $staff[$collection] = true;
+                $makers[$collection] ??= [];
+                continue;
             }
+            $makers[$collection][$maker][$year] = $year;
         }
         $roll = [];
-        foreach ($groups as $heading => $byCollection) {
-            if ([] !== $byCollection) {
-                $roll[] = ['heading' => $heading, 'groups' => array_map(
-                    static fn (string $name, array $items): array => array_filter(['name' => $name, 'items' => $items]),
-                    array_map('strval', array_keys($byCollection)),
-                    array_values($byCollection),
-                )];
+        $groups = [];
+        foreach ($makers as $collection => $byMaker) {
+            $items = [];
+            foreach ($byMaker as $maker => $years) {
+                $years = array_filter($years);
+                sort($years);
+                $items[] = array_filter(['by' => $maker, 'when' => self::years($years)]);
             }
+            // In the order they worked: by their first year.
+            usort($items, static fn (array $a, array $b): int => ($a['when'] ?? '') <=> ($b['when'] ?? ''));
+            if (isset($staff[$collection])) {
+                $items[] = ['by' => [] === $items ? 'Staff photographers' : 'and staff photographers'];
+            }
+            $groups[] = array_filter(['name' => (string) $collection, 'items' => $items]);
         }
-        $note = [];
-        foreach ($restricted as $rights => $byCollection) {
-            $what = [];
-            foreach ($byCollection as $collection => $titles) {
-                // "Project Des Moines photographs" when the terms name the collection, else the titles.
-                $what[] = '' !== $collection && str_contains($rights, $collection) ? '' : implode(', ', $titles);
+        if ([] !== $groups) {
+            $roll[] = ['heading' => 'Photographs', 'groups' => $groups];
+        }
+
+        $papers = $others = [];
+        $credited = array_merge(...array_map('array_keys', array_values($makers ?: [[]])));
+        foreach (array_column($story['credits'] ?? [], 'label') as $label) {
+            $label = (string) $label;
+            if (preg_match('~^(?<paper>[^,(]+?)(?: \([^)]*\))?, (?<date>[A-Z][a-z]+ \d{1,2}, \d{4})(?:, page \d+)?: (?<title>.+)$~', $label, $m)) {
+                $title = preg_replace('~\s*\(continued\)$~', '', trim($m['title']));
+                $time = strtotime($m['date']) ?: 0;
+                $papers[trim($m['paper'])][$time.'|'.$title] = ['when' => self::shortDate($m['date']), 'title' => $title, 'sort' => $time];
+                continue;
             }
-            $what = implode(', ', array_filter($what));
-            $note[] = rtrim('' === $what ? $rights : $what.': '.$rights, '.').'.';
+            foreach ($credited as $maker) {
+                $name = explode(',', $maker)[0];
+                if ('' !== $name && str_starts_with($label, $name)) {
+                    continue 2;
+                }
+            }
+            $others[] = $label;
+        }
+        foreach ($papers as $paper => $items) {
+            uasort($items, static fn (array $a, array $b): int => $a['sort'] <=> $b['sort']);
+            $roll[] = ['heading' => 'From the '.$paper, 'groups' => [['items' => array_values(array_map(
+                static fn (array $i): array => ['when' => $i['when'], 'title' => $i['title']],
+                $items,
+            ))]]];
+        }
+        if ([] !== $others) {
+            $roll[] = ['heading' => [] === $papers ? 'Sources' : 'Other sources', 'lines' => $others];
+        }
+
+        $thanks = array_values(array_filter((array) ($story['meta']['thanks'] ?? []), 'is_string'));
+        $note = [];
+        foreach ($restricted as $rights => $collections) {
+            $names = array_filter(array_map('strval', array_keys($collections)));
+            $thanked = [] !== array_filter($names, static fn (string $name): bool => [] !== array_filter(
+                $thanks,
+                static fn (string $line): bool => str_contains($line, $name) && str_contains(strtolower($line), 'permission'),
+            ));
+            if (!$thanked) {
+                $note[] = rtrim($rights, '.').'.';
+            }
         }
         if ($open) {
             sort($licences);
-            $note[] = ([] === $restricted ? 'All photographs are' : 'The others are').' in the public domain'
-                .([] === $licences ? '.' : ' or openly licensed: '.implode(', ', $licences).'.');
+            $from = array_filter(array_map('strval', array_keys($openFrom)));
+            $note[] = ([] === $restricted ? 'All pictures are' : ('' === ($list = self::andList($from)) ? 'The other pictures are' : "The $list pictures are")).' in the public domain'
+                .([] === $licences ? '.' : ' or openly licensed ('.implode(', ', $licences).').');
         }
         if (\is_string($url = $story['meta']['assetsUrl'] ?? null) && '' !== $url) {
-            $note[] = 'Every photograph and source, with its licence: '.$url;
+            $note[] = 'Every picture and source, with its licence: '.$url;
         }
         if ([] !== $note) {
             $roll[] = ['heading' => 'Rights', 'lines' => $note];
         }
-        if (($labels = array_column($story['credits'] ?? [], 'label')) !== []) {
-            $roll[] = ['heading' => 'Sources', 'lines' => $labels];
-        }
-        if (($thanks = array_values(array_filter((array) ($story['meta']['thanks'] ?? []), 'is_string'))) !== []) {
+        if ([] !== $thanks) {
             $roll[] = ['heading' => 'Thanks', 'lines' => $thanks];
         }
 
@@ -700,6 +840,50 @@ final class StoryTimeline
         }
 
         return true;
+    }
+
+    /** The maker in a `by` credit: "Ray Dilley, Rappahannock News, March 6, 1975" is Ray Dilley; the collection alone is no one. */
+    private static function maker(string $by, string $collection): string
+    {
+        $by = trim($by);
+        if ('' === $by || ('' !== $collection && str_starts_with($by, $collection))) {
+            return '';
+        }
+        if ('' !== $collection && false !== $at = strpos($by, ', '.$collection)) {
+            $by = substr($by, 0, $at);
+        }
+
+        return trim($by, ' ,');
+    }
+
+    /** @param array<string> $items "A", "A and B", "A, B and C". */
+    private static function andList(array $items): string
+    {
+        $items = array_values($items);
+        $last = array_pop($items);
+
+        return null === $last ? '' : ([] === $items ? $last : implode(', ', $items).' and '.$last);
+    }
+
+    /** @param list<string> $years "1980", "1965, 1973" or "1972–1975" for a run of three or more. */
+    private static function years(array $years): string
+    {
+        $years = array_values(array_unique($years));
+        if (\count($years) >= 3) {
+            return reset($years).'–'.end($years);
+        }
+
+        return implode(', ', $years);
+    }
+
+    /** "February 4, 1965" as "Feb. 4, 1965", the AP way (March to July in full). */
+    private static function shortDate(string $date): string
+    {
+        return preg_replace(
+            ['~^January~', '~^February~', '~^August~', '~^September~', '~^October~', '~^November~', '~^December~'],
+            ['Jan.', 'Feb.', 'Aug.', 'Sept.', 'Oct.', 'Nov.', 'Dec.'],
+            $date,
+        ) ?? $date;
     }
 
     /**
